@@ -8,6 +8,7 @@ fn main() {
     let android = target_os == "android";
     let horizon = target_os == "horizon";
     let emscripten = target_os == "emscripten";
+    let windows = target_os == "windows";
     if android || emscripten {
         if android {
             println!("cargo:rustc-cdylib-link-arg=-Wl,-z,max-page-size=16384");
@@ -31,8 +32,22 @@ fn main() {
             shaders.std("gnu99").define("alloca", Some("__builtin_alloca"));
         } else if android {
             shaders.std("c99");
+        } else if windows {
+            shaders
+                .cpp(true)
+                .std("c++17")
+                .file("src/blotworx/d3d9_translate_bridge.cpp");
         } else {
-            shaders.cpp(true).std("c++17").file("src/blotworx/d3d9_translate_bridge.cpp");
+            // Compiling the C sources fails on clang
+            cc::Build::new()
+                .cpp(true)
+                .std("c++17")
+                .opt_level(2)
+                .define("MOJOSHADER_NO_VERSION_INCLUDE", None)
+                .include("third_party/mojoshader")
+                .file("src/blotworx/d3d9_translate_bridge.cpp")
+                .compile("blotworx_shader_bridge");
+            shaders.std("c99");
         }
         shaders
             .opt_level(2)
