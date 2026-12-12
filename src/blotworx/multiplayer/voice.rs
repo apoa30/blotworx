@@ -1,5 +1,6 @@
 //! Real-time proximity voice chat: 16 kHz mono G.711 µ-law codec, Windows `winmm`
-//! microphone capture (`waveIn*`), and 3D spatialized stereo voice playback (`waveOut*`).
+//! microphone capture (`waveIn*`) or macOS CoreAudio input, and 3D spatialized
+//! stereo voice playback (`waveOut*` on Windows, CoreAudio on macOS).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -191,7 +192,15 @@ impl VoiceEngine {
                 .spawn(move || winmm_voice::capture_loop(s))
                 .ok()
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let capture_thread = {
+            let s = shared.clone();
+            thread::Builder::new()
+                .name("blotworx-voice-in".into())
+                .spawn(move || macos_voice::capture_loop(s))
+                .ok()
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let capture_thread = None;
 
         #[cfg(windows)]
@@ -202,7 +211,15 @@ impl VoiceEngine {
                 .spawn(move || winmm_voice::playback_loop(s))
                 .ok()
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let playback_thread = {
+            let s = shared.clone();
+            thread::Builder::new()
+                .name("blotworx-voice-out".into())
+                .spawn(move || macos_voice::playback_loop(s))
+                .ok()
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
         let playback_thread = None;
 
         Self {
@@ -635,6 +652,312 @@ mod winmm_voice {
         }
     }
 }
+
+/// CoreAudio voice capture/playback for macOS
+#[cfg(target_os = "macos")]
+mod macos_voice {
+    use super::*;
+    use crate::blotworx::macos_audio;
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    fn process_capture_frame(shared: &SharedVoice, pcm: &[i16], vad_hangover: &mut u32) {
+        let cfg = shared
+            .settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if !cfg.enabled || cfg.mic_muted {
+            shared.speaking_now.store(false, Ordering::Release);
+            shared.mic_level_bits.store(0.0f32.to_bits(), Ordering::Release);
+            return;
+        }
+        let gain = cfg.mic_gain.clamp(0.1, 4.0);
+        let mut peak = 0.0f32;
+        let mut scaled = Vec::with_capacity(pcm.len());
+        for &s in pcm {
+            let v = ((s as f32) * gain).clamp(-32767.0, 32767.0);
+            peak = peak.max(v.abs() / 32768.0);
+            scaled.push(v as i16);
+        }
+        shared
+            .mic_level_bits
+            .store(peak.to_bits(), Ordering::Release);
+        let should_tx = if cfg.push_to_talk {
+            shared.ptt_held.load(Ordering::Acquire)
+        } else if peak >= cfg.vad_threshold {
+            *vad_hangover = 12;
+            true
+        } else if *vad_hangover > 0 {
+            *vad_hangover -= 1;
+            true
+        } else {
+            false
+        };
+        shared.speaking_now.store(should_tx, Ordering::Release);
+        if should_tx {
+            let encoded = encode_ulaw_frame(&scaled);
+            if cfg.loopback_test {
+                let listener_pos = shared
+                    .listener
+                    .lock()
+                    .map(|l| l.position)
+                    .unwrap_or([0.0; 3]);
+                if let Ok(mut map) = shared.speakers.lock() {
+                    let entry = map.entry(255).or_insert_with(|| SpeakerQueue {
+                        samples: VecDeque::new(),
+                        pos: listener_pos,
+                        muted: false,
+                    });
+                    entry.pos = listener_pos;
+                    for &s in &scaled {
+                        entry.samples.push_back(s);
+                    }
+                    while entry.samples.len() > VOICE_FRAME_SAMPLES * 8 {
+                        entry.samples.pop_front();
+                    }
+                }
+            }
+            if let Ok(mut q) = shared.captured.lock() {
+                if q.len() < 16 {
+                    q.push_back(encoded);
+                }
+            }
+        }
+    }
+
+    pub fn capture_loop(shared: Arc<SharedVoice>) {
+        let host = cpal::default_host();
+        let Some(device) = host.default_input_device() else {
+            log::warn!("Voice chat microphone unavailable: no default input device");
+            shared.mic_available.store(false, Ordering::Release);
+            return;
+        };
+        let Ok(supported) = device.default_input_config() else {
+            log::warn!("Voice chat microphone unavailable: no default input format");
+            shared.mic_available.store(false, Ordering::Release);
+            return;
+        };
+        let source_rate = supported.sample_rate().0.max(1);
+        let source_channels = supported.channels().max(1) as usize;
+        let format = supported.sample_format();
+        let config = supported.config();
+        let resampled: Arc<Mutex<VecDeque<i16>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let stream = build_input_stream(
+            &device,
+            &config,
+            format,
+            source_rate,
+            source_channels,
+            resampled.clone(),
+        );
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                log::warn!("Voice chat microphone unavailable, error: {error:#}");
+                shared.mic_available.store(false, Ordering::Release);
+                return;
+            }
+        };
+        if stream.play().is_err() {
+            log::warn!("Voice chat microphone unavailable: input stream failed to start");
+            shared.mic_available.store(false, Ordering::Release);
+            return;
+        }
+        shared.mic_available.store(true, Ordering::Release);
+        let mut vad_hangover: u32 = 0;
+        let mut frame: Vec<i16> = Vec::with_capacity(VOICE_FRAME_SAMPLES);
+        while shared.running.load(Ordering::Acquire) {
+            {
+                let Ok(mut queue) = resampled.lock() else {
+                    break;
+                };
+                while frame.len() < VOICE_FRAME_SAMPLES {
+                    match queue.pop_front() {
+                        Some(sample) => frame.push(sample),
+                        None => break,
+                    }
+                }
+            }
+            if frame.len() == VOICE_FRAME_SAMPLES {
+                let pcm = std::mem::take(&mut frame);
+                process_capture_frame(&shared, &pcm, &mut vad_hangover);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        drop(stream);
+    }
+
+    fn build_input_stream(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        format: cpal::SampleFormat,
+        source_rate: u32,
+        channels: usize,
+        out: Arc<Mutex<VecDeque<i16>>>,
+    ) -> anyhow::Result<cpal::Stream> {
+        macro_rules! typed {
+            ($sample:ty) => {
+                build_input_typed::<$sample>(device, config, source_rate, channels, out.clone())?
+            };
+        }
+        Ok(match format {
+            cpal::SampleFormat::I8 => typed!(i8),
+            cpal::SampleFormat::I16 => typed!(i16),
+            cpal::SampleFormat::I32 => typed!(i32),
+            cpal::SampleFormat::I64 => typed!(i64),
+            cpal::SampleFormat::U8 => typed!(u8),
+            cpal::SampleFormat::U16 => typed!(u16),
+            cpal::SampleFormat::U32 => typed!(u32),
+            cpal::SampleFormat::U64 => typed!(u64),
+            cpal::SampleFormat::F32 => typed!(f32),
+            cpal::SampleFormat::F64 => typed!(f64),
+            other => anyhow::bail!("Unsupported voice input sample format {other:?}"),
+        })
+    }
+
+    fn build_input_typed<T>(
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+        source_rate: u32,
+        channels: usize,
+        out: Arc<Mutex<VecDeque<i16>>>,
+    ) -> anyhow::Result<cpal::Stream>
+    where
+        T: cpal::SizedSample + Send + 'static,
+        i16: cpal::FromSample<T>,
+    {
+        let mut source: VecDeque<i16> = VecDeque::new();
+        let mut position: f64 = 0.0;
+        let step = f64::from(source_rate.max(1)) / f64::from(VOICE_SAMPLE_RATE);
+        let stream = device.build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                for frame in data.chunks_exact(channels.max(1)) {
+                    let mut sum: i32 = 0;
+                    for &sample in frame {
+                        sum += i32::from(<i16 as cpal::Sample>::from_sample(sample));
+                    }
+                    source.push_back((sum / channels.max(1) as i32) as i16);
+                }
+                if source.len() > VOICE_SAMPLE_RATE as usize * 2 {
+                    let excess = source.len() - VOICE_SAMPLE_RATE as usize;
+                    for _ in 0..excess {
+                        source.pop_front();
+                    }
+                    position = position.max(0.0);
+                }
+                let mut produced: Vec<i16> = Vec::new();
+                while position + 1.0 < source.len() as f64 {
+                    let index = position as usize;
+                    let fraction = (position - index as f64) as f32;
+                    let a = f32::from(source[index]);
+                    let b = f32::from(source[index + 1]);
+                    produced.push((a + (b - a) * fraction) as i16);
+                    position += step;
+                }
+                let consumed = position as usize;
+                for _ in 0..consumed {
+                    source.pop_front();
+                }
+                position -= consumed as f64;
+                if !produced.is_empty() {
+                    if let Ok(mut queue) = out.try_lock() {
+                        queue.extend(produced);
+                        let cap = VOICE_SAMPLE_RATE as usize;
+                        while queue.len() > cap {
+                            queue.pop_front();
+                        }
+                    }
+                }
+            },
+            move |error| log::warn!("Voice chat microphone stream error: {error}"),
+            None,
+        )?;
+        Ok(stream)
+    }
+
+    pub fn playback_loop(shared: Arc<SharedVoice>) {
+        // One second of 16 kHz frames
+        let output = match macos_audio::Output::open(
+            VOICE_SAMPLE_RATE,
+            2,
+            VOICE_SAMPLE_RATE as usize,
+            true,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                log::warn!("Voice chat playback unavailable: {error:#}");
+                return;
+            }
+        };
+        let mut mix_l = vec![0.0f32; VOICE_FRAME_SAMPLES];
+        let mut mix_r = vec![0.0f32; VOICE_FRAME_SAMPLES];
+        while shared.running.load(Ordering::Acquire) {
+            let cfg = shared
+                .settings
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let listener = shared.listener.lock().map(|l| *l).unwrap_or_default();
+            mix_l.fill(0.0);
+            mix_r.fill(0.0);
+            let mut had_audio = false;
+            if cfg.enabled && !cfg.deafened {
+                if let Ok(mut map) = shared.speakers.lock() {
+                    for (&id, spk) in map.iter_mut() {
+                        if spk.muted || spk.samples.is_empty() {
+                            spk.samples.clear();
+                            continue;
+                        }
+                        let (gl, gr) = if id == 255 {
+                            (cfg.voice_volume, cfg.voice_volume)
+                        } else {
+                            proximity_stereo_gains(
+                                listener,
+                                spk.pos,
+                                cfg.proximity_range,
+                                cfg.voice_volume,
+                            )
+                        };
+                        let count = spk.samples.len().min(VOICE_FRAME_SAMPLES);
+                        if gl > 0.001 || gr > 0.001 {
+                            had_audio = true;
+                            for i in 0..count {
+                                let s = spk.samples.pop_front().unwrap_or(0) as f32 / 32768.0;
+                                mix_l[i] += s * gl;
+                                mix_r[i] += s * gr;
+                            }
+                        } else {
+                            // Out of proximity ranges
+                            for _ in 0..count {
+                                spk.samples.pop_front();
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(mut map) = shared.speakers.lock() {
+                for spk in map.values_mut() {
+                    spk.samples.clear();
+                }
+            }
+            if !had_audio {
+                thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            let mut stereo: Vec<i16> = Vec::with_capacity(VOICE_FRAME_SAMPLES * 2);
+            for i in 0..VOICE_FRAME_SAMPLES {
+                stereo.push((mix_l[i].tanh() * 32767.0) as i16);
+                stereo.push((mix_r[i].tanh() * 32767.0) as i16);
+            }
+            
+            let _ = output.push(&stereo, Duration::from_millis(50));
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

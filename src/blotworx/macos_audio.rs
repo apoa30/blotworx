@@ -252,3 +252,37 @@ where
     )?;
     Ok(stream)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_wraps_and_tracks_submitted_and_consumed_frames() {
+        let mut ring = Ring::new(4, 2);
+        ring.push(&[10, 20, 30, 40, 50, 60]);
+        assert_eq!(ring.submitted_frames, 3);
+        assert_eq!(ring.space(), 2);
+        let mut out = [0i16; 4];
+        ring.pop::<i16>(&mut out);
+        assert_eq!(out, [10, 20, 30, 40]);
+        assert_eq!(ring.consumed_frames, 2);
+        ring.push(&[70, 80, 90, 100]);
+        let mut out = [0i16; 4];
+        ring.pop::<i16>(&mut out);
+        assert_eq!(out, [50, 60, 70, 80]);
+        assert_eq!(ring.submitted_frames, 5);
+        assert_eq!(ring.consumed_frames, 4);
+    }
+
+    #[test]
+    fn ring_pop_zero_pads_when_underrun() {
+        let mut ring = Ring::new(4, 2);
+        ring.push(&[7, 8]);
+        let mut out = [9i16; 4];
+        ring.pop::<i16>(&mut out);
+        assert_eq!(out, [7, 8, 0, 0]);
+        assert_eq!(ring.consumed_frames, 1);
+        assert_eq!(ring.submitted_frames, 1);
+    }
+}

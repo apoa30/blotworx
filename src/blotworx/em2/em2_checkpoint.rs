@@ -86,10 +86,15 @@ pub(super) struct Snapshot {
 }
 
 pub(crate) fn default_save_dir() -> std::path::PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Blotworx Engine").join("em2-saves")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    #[cfg(all(not(windows), not(any(target_os = "horizon", target_os = "emscripten"))))]
+    let base = dirs::data_local_dir();
+    #[cfg(any(target_os = "horizon", target_os = "emscripten"))]
+    let base: Option<std::path::PathBuf> = None;
+    base.unwrap_or_else(std::env::temp_dir)
+        .join("Blotworx Engine")
+        .join("em2-saves")
 }
 
 pub(crate) fn slot_path(dir: &std::path::Path, slot: usize) -> std::path::PathBuf {

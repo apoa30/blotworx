@@ -144,6 +144,8 @@ fn steam_em2() -> Option<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         roots.extend([home.join(".steam/steam"), home.join(".local/share/Steam"),
             home.join(".var/app/com.valvesoftware.Steam/data/Steam")]);
+        #[cfg(target_os = "macos")]
+        roots.push(home.join("Library/Application Support/Steam"));
     }
     roots.into_iter().find_map(|steam| {
         let apps = steam.join("steamapps");
